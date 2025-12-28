@@ -2,3 +2,5 @@ aiogram>=3.0.0
 telethon>=1.30.0
 aiofiles
 python-dateutil
+python-dotenv
+cryptography

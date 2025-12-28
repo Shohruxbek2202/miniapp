@@ -18,6 +18,7 @@ data/
 
 # Config files with sensitive data
 config.py
+.env
 
 # System files
 .DS_Store

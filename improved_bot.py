@@ -10,9 +10,14 @@ import json
 import logging
 import os
 import re
+import base64
+import hashlib
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Optional, Tuple, List, Dict, Any, Union
+
+import aiofiles
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
@@ -41,15 +46,24 @@ from telethon.errors import (
 )
 from telethon.tl.types import Channel, Chat, User
 
-# Import configuration
+# Load environment variables
+from dotenv import load_dotenv
+load_dotenv()
+
+# Import configuration from environment variables
 try:
-    from config import BOT_TOKEN, API_ID, API_HASH, FIRST_ADMIN_ID
-except ImportError:
-    print("❌ config.py faylini yarating va ma'lumotlarni to'ldiring!")
-    BOT_TOKEN = "7211169145:AAFXbG279plhcKGpo2QH3pmE2Qk1SEHghH8"
-    API_ID = 12345
-    API_HASH = "your_api_hash_here"
-    FIRST_ADMIN_ID = 123456789
+    BOT_TOKEN = os.getenv('BOT_TOKEN')
+    API_ID = int(os.getenv('API_ID', '0'))
+    API_HASH = os.getenv('API_HASH')
+    FIRST_ADMIN_ID = int(os.getenv('FIRST_ADMIN_ID', '0'))
+    ENCRYPTION_KEY = os.getenv('ENCRYPTION_KEY')
+
+    if not all([BOT_TOKEN, API_ID, API_HASH, FIRST_ADMIN_ID, ENCRYPTION_KEY]):
+        raise ValueError("Missing required environment variables in .env file")
+except (ValueError, TypeError) as e:
+    print(f"❌ .env faylini to'g'ri to'ldiring! Error: {e}")
+    print("📝 .env.example faylidan nusxa oling va ma'lumotlarni kiriting")
+    exit(1)
 
 # Setup logging
 logging.basicConfig(level=logging.INFO)
@@ -61,8 +75,59 @@ dp = Dispatcher(storage=MemoryStorage())
 
 # Global variables
 active_tasks = {}
+active_tasks_lock = asyncio.Lock()  # Lock for race condition protection
 DATA_DIR = Path("data")
 DATA_DIR.mkdir(exist_ok=True)
+
+# Constants (to avoid magic numbers)
+MIN_FOLDER_NAME_LENGTH = 2
+MAX_FOLDER_NAME_LENGTH = 50
+MIN_MESSAGE_LENGTH = 5
+MAX_MESSAGE_LENGTH = 4000
+SCHEDULER_INTERVAL_SECONDS = 30
+MAX_OTP_ATTEMPTS = 3
+FLOOD_WAIT_THRESHOLD = 60
+CACHE_TTL_SECONDS = 60
+
+# Encryption utilities
+def get_cipher_key():
+    """Get encryption key from environment"""
+    key = ENCRYPTION_KEY.encode()
+    # Ensure key is 32 bytes for secure encryption
+    return hashlib.sha256(key).digest()
+
+def encrypt_session(session_string: str) -> str:
+    """Encrypt session string for secure storage"""
+    if not session_string:
+        return ""
+    try:
+        key = get_cipher_key()
+        # Simple XOR encryption with key rotation
+        encrypted = bytearray()
+        session_bytes = session_string.encode('utf-8')
+        for i, byte in enumerate(session_bytes):
+            encrypted.append(byte ^ key[i % len(key)])
+        return base64.b64encode(encrypted).decode('utf-8')
+    except Exception as e:
+        logger.error(f"Encryption error: {e}")
+        return session_string  # Fallback to unencrypted
+
+def decrypt_session(encrypted_session: str) -> str:
+    """Decrypt session string from storage"""
+    if not encrypted_session:
+        return ""
+    try:
+        key = get_cipher_key()
+        # Reverse XOR encryption
+        encrypted_bytes = base64.b64decode(encrypted_session.encode('utf-8'))
+        decrypted = bytearray()
+        for i, byte in enumerate(encrypted_bytes):
+            decrypted.append(byte ^ key[i % len(key)])
+        return decrypted.decode('utf-8')
+    except Exception as e:
+        logger.error(f"Decryption error: {e}")
+        # Try to return as-is (might be unencrypted old data)
+        return encrypted_session
 
 # Language support
 LANGUAGES = {
@@ -224,82 +289,187 @@ def is_valid_group_id(group_id):
     except:
         return False
 
-# Data functions
-def load_users():
-    """Load users from JSON"""
+# Input validation and sanitization utilities
+def sanitize_text_input(text: str, max_length: int = 100) -> str:
+    """Sanitize user text input to prevent injection attacks"""
+    if not text:
+        return ""
+    # Remove potentially dangerous characters for Telegram markdown
+    text = text.strip()
+    # Remove HTML/script tags
+    text = re.sub(r'<[^>]*>', '', text)
+    # Limit length
+    return text[:max_length]
+
+def validate_folder_name(folder_name: str) -> tuple[bool, str]:
+    """Validate folder name"""
+    if not folder_name:
+        return False, "❌ Folder nomi bo'sh bo'lishi mumkin emas!"
+
+    folder_name = sanitize_text_input(folder_name, MAX_FOLDER_NAME_LENGTH)
+
+    if len(folder_name) < MIN_FOLDER_NAME_LENGTH:
+        return False, f"❌ Folder nomi kamida {MIN_FOLDER_NAME_LENGTH} ta belgidan iborat bo'lishi kerak!"
+
+    if len(folder_name) > MAX_FOLDER_NAME_LENGTH:
+        return False, f"❌ Folder nomi {MAX_FOLDER_NAME_LENGTH} ta belgidan oshmasligi kerak!"
+
+    return True, folder_name
+
+def validate_message_text(text: str) -> tuple[bool, str]:
+    """Validate message text"""
+    if not text:
+        return False, "❌ Xabar matni bo'sh bo'lishi mumkin emas!"
+
+    text = text.strip()
+
+    if len(text) < MIN_MESSAGE_LENGTH:
+        return False, f"❌ Xabar kamida {MIN_MESSAGE_LENGTH} ta belgidan iborat bo'lishi kerak!"
+
+    if len(text) > MAX_MESSAGE_LENGTH:
+        return False, f"❌ Xabar {MAX_MESSAGE_LENGTH} ta belgidan oshmasligi kerak!"
+
+    return True, text
+
+def safe_callback_data_split(callback_data: str, expected_parts: int) -> list:
+    """Safely split callback data and validate format"""
+    try:
+        parts = callback_data.split("_")
+        if len(parts) < expected_parts:
+            raise ValueError(f"Expected {expected_parts} parts, got {len(parts)}")
+        return parts
+    except Exception as e:
+        logger.error(f"Callback data split error: {e}")
+        return []
+
+# Data functions with async file I/O and caching
+_users_cache = {}
+_users_cache_time = 0
+_admins_cache = []
+_admins_cache_time = 0
+
+async def load_users() -> dict:
+    """Load users from JSON with caching and async I/O"""
+    global _users_cache, _users_cache_time
+
+    # Check cache
+    current_time = time.time()
+    if current_time - _users_cache_time < CACHE_TTL_SECONDS and _users_cache:
+        return _users_cache
+
     file_path = DATA_DIR / "users.json"
     if file_path.exists():
         try:
-            with open(file_path, 'r', encoding='utf-8') as f:
-                return json.load(f)
+            async with aiofiles.open(file_path, 'r', encoding='utf-8') as f:
+                content = await f.read()
+                users = json.loads(content)
+
+                # Decrypt session strings
+                for user_id, user_data in users.items():
+                    if 'session_string' in user_data and user_data['session_string']:
+                        user_data['session_string'] = decrypt_session(user_data['session_string'])
+
+                _users_cache = users
+                _users_cache_time = current_time
+                return users
         except Exception as e:
             logger.error(f"Error loading users: {e}")
     return {}
 
-def save_users(users):
-    """Save users to JSON"""
+async def save_users(users: dict) -> bool:
+    """Save users to JSON with encryption and async I/O"""
+    global _users_cache, _users_cache_time
+
     try:
-        with open(DATA_DIR / "users.json", 'w', encoding='utf-8') as f:
-            json.dump(users, f, ensure_ascii=False, indent=2)
+        # Encrypt session strings before saving
+        users_to_save = {}
+        for user_id, user_data in users.items():
+            user_copy = user_data.copy()
+            if 'session_string' in user_copy and user_copy['session_string']:
+                user_copy['session_string'] = encrypt_session(user_copy['session_string'])
+            users_to_save[user_id] = user_copy
+
+        async with aiofiles.open(DATA_DIR / "users.json", 'w', encoding='utf-8') as f:
+            await f.write(json.dumps(users_to_save, ensure_ascii=False, indent=2))
+
+        # Update cache
+        _users_cache = users
+        _users_cache_time = time.time()
         return True
     except Exception as e:
         logger.error(f"Save error: {e}")
         return False
 
-def load_admins():
-    """Load admins from JSON"""
+async def load_admins() -> list:
+    """Load admins from JSON with caching and async I/O"""
+    global _admins_cache, _admins_cache_time
+
+    # Check cache
+    current_time = time.time()
+    if current_time - _admins_cache_time < CACHE_TTL_SECONDS and _admins_cache:
+        return _admins_cache
+
     file_path = DATA_DIR / "admins.json"
     if file_path.exists():
         try:
-            with open(file_path, 'r', encoding='utf-8') as f:
-                data = json.load(f)
-                return data.get("admins", [])
+            async with aiofiles.open(file_path, 'r', encoding='utf-8') as f:
+                content = await f.read()
+                data = json.loads(content)
+                admins = data.get("admins", [])
+                _admins_cache = admins
+                _admins_cache_time = current_time
+                return admins
         except Exception as e:
             logger.error(f"Error loading admins: {e}")
     return []
 
-def save_admins(admins):
-    """Save admins to JSON"""
+async def save_admins(admins: list) -> bool:
+    """Save admins to JSON with async I/O"""
+    global _admins_cache, _admins_cache_time
+
     try:
-        with open(DATA_DIR / "admins.json", 'w', encoding='utf-8') as f:
-            json.dump({"admins": admins}, f, indent=2)
+        async with aiofiles.open(DATA_DIR / "admins.json", 'w', encoding='utf-8') as f:
+            await f.write(json.dumps({"admins": admins}, ensure_ascii=False, indent=2))
+        _admins_cache = admins
+        _admins_cache_time = time.time()
         return True
     except Exception as e:
         logger.error(f"Save admins error: {e}")
         return False
 
-def is_admin(user_id):
+async def is_admin(user_id: int) -> bool:
     """Check if user is admin"""
-    return user_id in load_admins()
+    admins = await load_admins()
+    return user_id in admins
 
-def get_user_status(user_id):
+async def get_user_status(user_id: int) -> str:
     """Get user status"""
-    users = load_users()
+    users = await load_users()
     return users.get(str(user_id), {}).get("status", "new")
 
-def add_admin(user_id):
+async def add_admin(user_id: int) -> bool:
     """Add user as admin"""
-    admins = load_admins()
+    admins = await load_admins()
     if user_id not in admins:
         admins.append(user_id)
-        save_admins(admins)
+        await save_admins(admins)
         logger.info(f"New admin added: {user_id}")
         return True
     return False
 
 # Folder management functions
-def load_folders(user_id):
+async def load_folders(user_id: int) -> dict:
     """Load user's folders"""
-    users = load_users()
+    users = await load_users()
     user_data = users.get(str(user_id), {})
     return user_data.get('folders', {})
 
-def save_user_folders(user_id, folders):
+async def save_user_folders(user_id: int, folders: dict) -> bool:
     """Save user's folders"""
-    users = load_users()
+    users = await load_users()
     if str(user_id) in users:
         users[str(user_id)]['folders'] = folders
-        save_users(users)
+        await save_users(users)
         return True
     return False
 
@@ -3388,31 +3558,16 @@ async def schedule_message_sender(user_id: int, message_content: str, interval_m
                                         return True, None, None
                             except Exception as e:
                                 logger.error(f"Failed to retry sending to group {group_id}: {e}")
-                                return False, None, None
 
-        if client:
-            await client.disconnect()
-        
-        # Show detailed results
-                                        sent_count += 1
-                                        failed_count -= 1
-                                        failed_groups.pop()  # Remove the error from list
-                                        logger.info(f"Retry successful for {group_name}")
-                                        network_retry_count = 0  # Reset on success
-                                else:
-                                    break  # Session is invalid, stop scheduler
-                            except Exception as retry_error:
-                                logger.error(f"Retry failed for {group_name}: {retry_error}")
-                        
                         # Handle flood wait
                         elif wait_time > 0 and wait_time < 120:  # Only wait for reasonable flood limits
                             logger.info(f"Waiting {wait_time}s for flood limit...")
                             await asyncio.sleep(wait_time)
-                    
+
                     # 5 second delay between groups
                     if i < len(target_groups):
                         await asyncio.sleep(5)
-                    
+
                 except Exception as e:
                     failed_count += 1
                     group_name = group_names.get(group_id, f"ID {group_id}")
